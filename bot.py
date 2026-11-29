@@ -57,6 +57,22 @@ CONFIG = dict(DEFAULT_CONFIG)
 STOP_WORDS = set(DEFAULT_STOP_WORDS)
 SEEN_LOTS: set[str] = set()
 
+GRAPHQL_QUERY = """
+query Items($pagination: Pagination, $filter: ItemFilter, $sort: Sort) {
+  items(pagination: $pagination, filter: $filter, sort: $sort) {
+    edges {
+      node {
+        id
+        slug
+        name
+        price
+        rawPrice
+      }
+    }
+  }
+}
+"""
+
 
 def load_state() -> None:
     if not STATE_FILE.exists():
@@ -115,8 +131,36 @@ def has_nft_marker(title: str) -> bool:
     return any(marker in text for marker in NFT_MARKERS)
 
 
+def _find_category_id(data) -> str | None:
+    """Ищет ID категории (например, nft) в __NEXT_DATA__."""
+    found = None
+
+    def walk(obj):
+        nonlocal found
+        if found:
+            return
+        if isinstance(obj, dict):
+            # Ищем объект категории с slug == "nft" или ключ gameCategory
+            if obj.get("slug") == "nft" and obj.get("id"):
+                found = str(obj["id"])
+                return
+            if "gameCategory" in obj and isinstance(obj["gameCategory"], dict):
+                gc = obj["gameCategory"]
+                if gc.get("id"):
+                    found = str(gc["id"])
+                    return
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(data)
+    return found
+
+
 def _extract_from_json(data) -> list[dict]:
-    """Рекурсивный поиск карточек товаров в __NEXT_DATA__."""
+    """Рекурсивный поиск карточек товаров в JSON."""
     lots = []
 
     def walk(obj):
@@ -152,48 +196,8 @@ def _extract_from_json(data) -> list[dict]:
     return lots
 
 
-def _extract_from_html(soup: BeautifulSoup) -> list[dict]:
-    """Резервный парсинг карточек напрямую из HTML-ссылок /products/..."""
-    lots = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if "/products/" not in href:
-            continue
-
-        slug = href.split("/products/", 1)[1].split("?")[0].strip("/")
-        if not slug:
-            continue
-
-        text = " ".join(a.get_text(" ", strip=True).split())
-        price_match = re.search(r"(\d[\d\s]{0,8})\s*₽", text)
-        if not price_match:
-            continue
-
-        try:
-            price_val = float(price_match.group(1).replace(" ", ""))
-        except ValueError:
-            continue
-
-        # Убираем цену и скидку из текста, чтобы получить название
-        title = re.sub(r"\d[\d\s]{0,8}\s*₽", "", text)
-        title = re.sub(r"-\d+%", "", title).strip(" -|·")
-        if not title:
-            img = a.find("img", alt=True)
-            title = img["alt"].strip() if img and img.get("alt") else slug
-
-        full_url = href if href.startswith("http") else f"https://playerok.com{href}"
-        lots.append({
-            "id": slug,
-            "title": title[:120],
-            "price": price_val,
-            "url": full_url,
-        })
-
-    return lots
-
-
 def fetch_playerok_lots(debug: bool = False) -> tuple[list[dict], str | None, dict]:
-    """Загружает страницу Playerok и извлекает лоты (JSON + HTML)."""
+    """Загружает страницу Playerok, достаёт category_id и запрашивает лоты через GraphQL API."""
     proxy_url = CONFIG.get("proxy_url", "").strip()
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     diag = {
@@ -201,15 +205,18 @@ def fetch_playerok_lots(debug: bool = False) -> tuple[list[dict], str | None, di
         "status": None,
         "page_title": "",
         "has_next_data": False,
+        "page_props_keys": [],
+        "category_id": None,
+        "gql_status": None,
+        "gql_error": "",
         "json_count": 0,
-        "html_count": 0,
-        "sample_links": [],
+        "gql_count": 0,
     }
 
     try:
-        resp = cffi_requests.get(
+        session = cffi_requests.Session(impersonate="chrome124")
+        resp = session.get(
             CONFIG["url"],
-            impersonate="chrome124",
             timeout=20,
             proxies=proxies,
             headers={
@@ -227,25 +234,64 @@ def fetch_playerok_lots(debug: bool = False) -> tuple[list[dict], str | None, di
             diag["page_title"] = soup.title.string.strip()
 
         lots_json = []
+        category_id = None
         next_data_tag = soup.find("script", id="__NEXT_DATA__")
         if next_data_tag and next_data_tag.string:
             diag["has_next_data"] = True
             try:
                 data = json.loads(next_data_tag.string)
+                page_props = data.get("props", {}).get("pageProps", {})
+                if isinstance(page_props, dict):
+                    diag["page_props_keys"] = list(page_props.keys())[:10]
+                category_id = _find_category_id(data)
+                diag["category_id"] = category_id
                 lots_json = _extract_from_json(data)
             except Exception as e:
                 logging.warning(f"Ошибка разбора __NEXT_DATA__: {e}")
 
-        lots_html = _extract_from_html(soup)
+        lots_gql = []
+        if category_id:
+            payload = {
+                "operationName": "Items",
+                "query": GRAPHQL_QUERY,
+                "variables": {
+                    "pagination": {"first": 30},
+                    "filter": {
+                        "gameCategoryId": category_id,
+                        "status": ["APPROVED"],
+                    },
+                    "sort": {
+                        "field": "PRICE",
+                        "direction": "ASC",
+                    },
+                },
+            }
+            gql_resp = session.post(
+                "https://playerok.com/graphql",
+                json=payload,
+                timeout=20,
+                proxies=proxies,
+                headers={
+                    "Accept": "*/*",
+                    "Content-Type": "application/json",
+                    "Origin": "https://playerok.com",
+                    "Referer": CONFIG["url"],
+                    "Accept-Language": "ru-RU,ru;q=0.9",
+                },
+            )
+            diag["gql_status"] = gql_resp.status_code
+            if gql_resp.status_code == 200:
+                gql_data = gql_resp.json()
+                if "errors" in gql_data:
+                    diag["gql_error"] = str(gql_data["errors"])[:200]
+                lots_gql = _extract_from_json(gql_data)
+            else:
+                diag["gql_error"] = gql_resp.text[:200]
 
         diag["json_count"] = len(lots_json)
-        diag["html_count"] = len(lots_html)
-        if debug:
-            diag["sample_links"] = [
-                a["href"] for a in soup.find_all("a", href=True) if "/products/" in a["href"]
-            ][:5]
+        diag["gql_count"] = len(lots_gql)
 
-        combined = lots_json + lots_html
+        combined = lots_gql + lots_json
         unique_lots = {lot["id"]: lot for lot in combined}.values()
         sorted_lots = sorted(unique_lots, key=lambda x: x["price"])
         return sorted_lots, None, diag
@@ -354,16 +400,19 @@ async def cmd_check(message: types.Message):
 async def cmd_debug(message: types.Message):
     if not is_admin(message):
         return
-    await message.answer("🛠 Запрашиваю страницу для диагностики...")
+    await message.answer("🛠 Запрашиваю страницу и GraphQL API...")
     lots, error, diag = await asyncio.to_thread(fetch_playerok_lots, True)
     lines = [
         f"🔗 URL: <code>{diag['url']}</code>",
         f"📡 HTTP статус: <b>{diag['status']}</b>",
         f"📄 Title: <code>{diag['page_title'] or 'пусто'}</code>",
-        f"📦 __NEXT_DATA__: <b>{'да' if diag['has_next_data'] else 'нет'}</b>",
-        f"🧩 Лотов из JSON: <b>{diag['json_count']}</b>",
-        f"🧩 Лотов из HTML: <b>{diag['html_count']}</b>",
+        f"🔑 pageProps keys: <code>{', '.join(diag['page_props_keys']) or 'нет'}</code>",
+        f"🏷 Category ID: <code>{diag['category_id'] or 'не найден'}</code>",
+        f"⚡ GraphQL статус: <b>{diag['gql_status']}</b>",
+        f"🧩 Лотов из GraphQL: <b>{diag['gql_count']}</b> | из JSON: <b>{diag['json_count']}</b>",
     ]
+    if diag["gql_error"]:
+        lines.append(f"⚠️ GraphQL ответ: <code>{diag['gql_error']}</code>")
     if error:
         lines.append(f"⚠️ Ошибка: <code>{error}</code>")
     if lots:

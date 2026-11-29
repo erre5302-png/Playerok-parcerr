@@ -20,7 +20,7 @@ logging.basicConfig(
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or "0")
-PROXY_URL = os.getenv("PROXY_URL", "").strip()
+ENV_PROXY = os.getenv("PROXY_URL", "").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -30,10 +30,11 @@ if not ADMIN_ID:
 STATE_FILE = Path("state.json")
 
 DEFAULT_CONFIG = {
-    "url": "https://playerok.com/apps/telegram/nft",
+    "url": os.getenv("TARGET_URL", "https://playerok.com/telegram/nft?sort=price_ASC").strip(),
     "min_price": int(os.getenv("MIN_PRICE", "150")),
     "max_price": int(os.getenv("MAX_PRICE", "1500")),
     "check_interval": int(os.getenv("CHECK_INTERVAL", "60")),
+    "proxy_url": ENV_PROXY,
 }
 
 DEFAULT_STOP_WORDS = [
@@ -48,7 +49,8 @@ NFT_MARKERS = [
     "t.me/nft", "pepe", "durov", "calendar", "candle", "lol pop",
     "cake", "ring", "cigar", "loot bag", "input key", "skull",
     "star notepad", "jelly bunny", "spy agaric", "kissed frog",
-    "vintage", "plush", "коллекцион", "улучшен", "мишка", "пепе"
+    "vintage", "plush", "candy cane", "whip cupcake", "lunar snake",
+    "коллекцион", "улучшен", "мишка", "пепе"
 ]
 
 CONFIG = dict(DEFAULT_CONFIG)
@@ -61,7 +63,10 @@ def load_state() -> None:
         return
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        CONFIG.update(data.get("config", {}))
+        saved_cfg = data.get("config", {})
+        CONFIG.update(saved_cfg)
+        if not CONFIG.get("proxy_url") and ENV_PROXY:
+            CONFIG["proxy_url"] = ENV_PROXY
         if "stop_words" in data:
             STOP_WORDS.clear()
             STOP_WORDS.update(data["stop_words"])
@@ -110,9 +115,97 @@ def has_nft_marker(title: str) -> bool:
     return any(marker in text for marker in NFT_MARKERS)
 
 
-def fetch_playerok_lots() -> tuple[list[dict], str | None]:
-    """Загружает страницу Playerok и извлекает лоты из __NEXT_DATA__."""
-    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+def _extract_from_json(data) -> list[dict]:
+    """Рекурсивный поиск карточек товаров в __NEXT_DATA__."""
+    lots = []
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            slug = obj.get("slug")
+            name = obj.get("name") or obj.get("title")
+            price = obj.get("price")
+            if price is None:
+                price = obj.get("rawPrice")
+            item_id = obj.get("id") or slug
+
+            if slug and name and price is not None:
+                try:
+                    price_val = float(str(price).replace(" ", "").replace("₽", ""))
+                    if price_val > 0:
+                        lots.append({
+                            "id": str(item_id),
+                            "title": str(name).strip(),
+                            "price": price_val,
+                            "url": f"https://playerok.com/products/{slug}",
+                        })
+                        return
+                except (TypeError, ValueError):
+                    pass
+
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(data)
+    return lots
+
+
+def _extract_from_html(soup: BeautifulSoup) -> list[dict]:
+    """Резервный парсинг карточек напрямую из HTML-ссылок /products/..."""
+    lots = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "/products/" not in href:
+            continue
+
+        slug = href.split("/products/", 1)[1].split("?")[0].strip("/")
+        if not slug:
+            continue
+
+        text = " ".join(a.get_text(" ", strip=True).split())
+        price_match = re.search(r"(\d[\d\s]{0,8})\s*₽", text)
+        if not price_match:
+            continue
+
+        try:
+            price_val = float(price_match.group(1).replace(" ", ""))
+        except ValueError:
+            continue
+
+        # Убираем цену и скидку из текста, чтобы получить название
+        title = re.sub(r"\d[\d\s]{0,8}\s*₽", "", text)
+        title = re.sub(r"-\d+%", "", title).strip(" -|·")
+        if not title:
+            img = a.find("img", alt=True)
+            title = img["alt"].strip() if img and img.get("alt") else slug
+
+        full_url = href if href.startswith("http") else f"https://playerok.com{href}"
+        lots.append({
+            "id": slug,
+            "title": title[:120],
+            "price": price_val,
+            "url": full_url,
+        })
+
+    return lots
+
+
+def fetch_playerok_lots(debug: bool = False) -> tuple[list[dict], str | None, dict]:
+    """Загружает страницу Playerok и извлекает лоты (JSON + HTML)."""
+    proxy_url = CONFIG.get("proxy_url", "").strip()
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    diag = {
+        "url": CONFIG["url"],
+        "status": None,
+        "page_title": "",
+        "has_next_data": False,
+        "json_count": 0,
+        "html_count": 0,
+        "sample_links": [],
+    }
+
     try:
         resp = cffi_requests.get(
             CONFIG["url"],
@@ -120,54 +213,50 @@ def fetch_playerok_lots() -> tuple[list[dict], str | None]:
             timeout=20,
             proxies=proxies,
             headers={
-                "Accept-Language": "ru-RU,ru;q=0.9",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
                 "Referer": "https://playerok.com/",
             },
         )
+        diag["status"] = resp.status_code
         if resp.status_code != 200:
-            return [], f"Playerok вернул статус {resp.status_code}"
+            return [], f"Playerok вернул статус {resp.status_code}", diag
 
         soup = BeautifulSoup(resp.text, "html.parser")
+        if soup.title and soup.title.string:
+            diag["page_title"] = soup.title.string.strip()
+
+        lots_json = []
         next_data_tag = soup.find("script", id="__NEXT_DATA__")
-        if not next_data_tag or not next_data_tag.string:
-            return [], "Не найден блок __NEXT_DATA__ (возможно, сработала защита Cloudflare — нужен PROXY_URL)."
+        if next_data_tag and next_data_tag.string:
+            diag["has_next_data"] = True
+            try:
+                data = json.loads(next_data_tag.string)
+                lots_json = _extract_from_json(data)
+            except Exception as e:
+                logging.warning(f"Ошибка разбора __NEXT_DATA__: {e}")
 
-        data = json.loads(next_data_tag.string)
-        lots = []
+        lots_html = _extract_from_html(soup)
 
-        def extract_items(obj):
-            if isinstance(obj, dict):
-                if "id" in obj and "name" in obj and "price" in obj and "slug" in obj:
-                    try:
-                        price_val = float(obj["price"])
-                    except (TypeError, ValueError):
-                        return
-                    lots.append({
-                        "id": str(obj["id"]),
-                        "title": str(obj["name"]).strip(),
-                        "price": price_val,
-                        "url": f"https://playerok.com/products/{obj['slug']}",
-                    })
-                else:
-                    for v in obj.values():
-                        extract_items(v)
-            elif isinstance(obj, list):
-                for item in obj:
-                    extract_items(item)
+        diag["json_count"] = len(lots_json)
+        diag["html_count"] = len(lots_html)
+        if debug:
+            diag["sample_links"] = [
+                a["href"] for a in soup.find_all("a", href=True) if "/products/" in a["href"]
+            ][:5]
 
-        extract_items(data)
-
-        unique_lots = {lot["id"]: lot for lot in lots}.values()
+        combined = lots_json + lots_html
+        unique_lots = {lot["id"]: lot for lot in combined}.values()
         sorted_lots = sorted(unique_lots, key=lambda x: x["price"])
-        return sorted_lots, None
+        return sorted_lots, None, diag
 
     except Exception as e:
         logging.error(f"Ошибка при парсинге Playerok: {e}")
-        return [], f"Ошибка запроса: {e}"
+        return [], f"Ошибка запроса: {e}", diag
 
 
 async def check_and_notify(manual: bool = False) -> None:
-    lots, error = await asyncio.to_thread(fetch_playerok_lots)
+    lots, error, _ = await asyncio.to_thread(fetch_playerok_lots, False)
     if error:
         logging.warning(error)
         if manual:
@@ -176,7 +265,10 @@ async def check_and_notify(manual: bool = False) -> None:
 
     if not lots:
         if manual:
-            await bot.send_message(ADMIN_ID, "Лоты на странице не найдены.")
+            await bot.send_message(
+                ADMIN_ID,
+                "Лоты на странице не найдены. Отправьте /debug, чтобы посмотреть ответ сайта.",
+            )
         return
 
     found_new = 0
@@ -208,7 +300,10 @@ async def check_and_notify(manual: bool = False) -> None:
             break
 
     if manual and found_new == 0:
-        await bot.send_message(ADMIN_ID, "Новых подходящих NFT-подарков сейчас нет.")
+        await bot.send_message(
+            ADMIN_ID,
+            f"Найдено лотов на странице: {len(lots)}, но новых подходящих под фильтр ({CONFIG['min_price']}–{CONFIG['max_price']} ₽) сейчас нет.",
+        )
 
 
 async def monitor_loop() -> None:
@@ -225,21 +320,26 @@ def is_admin(message: types.Message) -> bool:
 async def cmd_start(message: types.Message):
     if not is_admin(message):
         return
-    proxy_status = "подключён" if PROXY_URL else "не задан"
+    proxy_status = "подключён" if CONFIG.get("proxy_url") else "не задан"
     text = (
         "🤖 <b>Мониторинг NFT на Playerok запущен</b>\n\n"
+        f"🔗 Раздел: <code>{CONFIG['url']}</code>\n"
         f"💰 Диапазон цен: <b>{CONFIG['min_price']} – {CONFIG['max_price']} ₽</b>\n"
         f"⏱ Интервал: <b>{CONFIG['check_interval']} сек</b>\n"
         f"🚫 Стоп-слов в базе: <b>{len(STOP_WORDS)}</b>\n"
         f"🌐 Прокси: <b>{proxy_status}</b>\n\n"
         "<b>Команды:</b>\n"
         "/check — проверить сейчас\n"
+        "/debug — диагностика ответа сайта\n"
         "/setprice 200 1200 — изменить мин/макс цену\n"
-        "/addstop слово — добавить слово в чёрный список\n"
-        "/delstop слово — удалить слово из чёрного списка\n"
+        "/seturl ссылка — сменить страницу парсинга\n"
+        "/setproxy http://user:pass@ip:port — задать прокси\n"
+        "/delproxy — отключить прокси\n"
+        "/addstop слово — добавить стоп-слово\n"
+        "/delstop слово — удалить стоп-слово\n"
         "/stops — показать список стоп-слов"
     )
-    await message.answer(text, parse_mode="HTML")
+    await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
 
 
 @dp.message(Command("check"))
@@ -248,6 +348,29 @@ async def cmd_check(message: types.Message):
         return
     await message.answer("🔍 Проверяю Playerok...")
     await check_and_notify(manual=True)
+
+
+@dp.message(Command("debug"))
+async def cmd_debug(message: types.Message):
+    if not is_admin(message):
+        return
+    await message.answer("🛠 Запрашиваю страницу для диагностики...")
+    lots, error, diag = await asyncio.to_thread(fetch_playerok_lots, True)
+    lines = [
+        f"🔗 URL: <code>{diag['url']}</code>",
+        f"📡 HTTP статус: <b>{diag['status']}</b>",
+        f"📄 Title: <code>{diag['page_title'] or 'пусто'}</code>",
+        f"📦 __NEXT_DATA__: <b>{'да' if diag['has_next_data'] else 'нет'}</b>",
+        f"🧩 Лотов из JSON: <b>{diag['json_count']}</b>",
+        f"🧩 Лотов из HTML: <b>{diag['html_count']}</b>",
+    ]
+    if error:
+        lines.append(f"⚠️ Ошибка: <code>{error}</code>")
+    if lots:
+        lines.append("\n<b>Первые 3 найденных лота (до фильтра):</b>")
+        for lot in lots[:3]:
+            lines.append(f"• {int(lot['price'])} ₽ — {lot['title'][:60]}")
+    await message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
 
 @dp.message(Command("setprice"))
@@ -266,6 +389,42 @@ async def cmd_setprice(message: types.Message):
     CONFIG["max_price"] = max_p
     save_state()
     await message.answer(f"✅ Новый диапазон: {min_p} – {max_p} ₽")
+
+
+@dp.message(Command("seturl"))
+async def cmd_seturl(message: types.Message):
+    if not is_admin(message):
+        return
+    url = (message.text or "").replace("/seturl", "", 1).strip()
+    if not url.startswith("http"):
+        await message.answer("Формат: <code>/seturl https://playerok.com/telegram/nft?sort=price_ASC</code>", parse_mode="HTML")
+        return
+    CONFIG["url"] = url
+    SEEN_LOTS.clear()
+    save_state()
+    await message.answer(f"✅ Новый URL сохранён:\n<code>{url}</code>", parse_mode="HTML", disable_web_page_preview=True)
+
+
+@dp.message(Command("setproxy"))
+async def cmd_setproxy(message: types.Message):
+    if not is_admin(message):
+        return
+    proxy = (message.text or "").replace("/setproxy", "", 1).strip()
+    if not proxy:
+        await message.answer("Формат: <code>/setproxy http://user:pass@ip:port</code>", parse_mode="HTML")
+        return
+    CONFIG["proxy_url"] = proxy
+    save_state()
+    await message.answer("✅ Прокси сохранён.")
+
+
+@dp.message(Command("delproxy"))
+async def cmd_delproxy(message: types.Message):
+    if not is_admin(message):
+        return
+    CONFIG["proxy_url"] = ""
+    save_state()
+    await message.answer("✅ Прокси отключён.")
 
 
 @dp.message(Command("addstop"))
